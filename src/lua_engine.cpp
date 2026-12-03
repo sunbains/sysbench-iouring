@@ -1530,8 +1530,15 @@ int l_sql_query_stream(lua_State* L) {
 int l_sql_pipeline(lua_State* L) {
     return protected_call(L, [&] {
         auto* connection = check_handle<LuaConnection>(L, 1, kConnectionMeta);
-        connection->m_pipeline_depth = static_cast<std::uint32_t>(
+        auto depth = static_cast<std::uint32_t>(
             std::clamp<lua_Integer>(luaL_checkinteger(L, 2), 0, 256));
+        // No deeper than the server lets the connection run ahead: past its
+        // window every send would first wait for a reply.
+        if (connection->m_connection != nullptr) {
+            const std::uint32_t window = connection->m_connection->pipeline_window();
+            if (window != 0 && depth > window) depth = window;
+        }
+        connection->m_pipeline_depth = depth;
         lua_pushboolean(L, 1);
         return 1;
     });

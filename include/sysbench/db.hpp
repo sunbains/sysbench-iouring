@@ -280,6 +280,9 @@ public:
         close();
         co_return;
     }
+    // The most requests the server lets this connection keep in flight (0:
+    // no limit it stated). A deeper window than this cannot be sent ahead.
+    [[nodiscard]] virtual std::uint32_t pipeline_window() const noexcept { return 0; }
     [[nodiscard]] virtual bool healthy() const noexcept = 0;
     [[nodiscard]] virtual std::string_view driver_name() const noexcept = 0;
 

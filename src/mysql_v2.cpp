@@ -776,6 +776,7 @@ public:
         return run_into(command, out, resource, error);
     }
     [[nodiscard]] std::uint32_t granted_depth() const noexcept { return m_granted_depth; }
+    [[nodiscard]] std::uint32_t pipeline_window() const noexcept override { return m_granted_depth; }
 
     Task<db::QueryResult> query(std::string_view sql,
                                 mem::MemoryResource& result_resource) override {
