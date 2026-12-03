@@ -64,6 +64,27 @@ Options::Options(mem::MemoryResource& resource) : m_resource(&resource) {
     add("db-driver", "Database driver to use", OptionType::String, "mysql");
     add("mysql-protocol", "sql-rust protocol revision: 1 (C++) or 2 (Rust client)",
         OptionType::Int, "1");
+    add("mysql-pipeline-depth",
+        "Protocol 2: pipelined requests in flight to ask the server for (0 or 1: none, at most 256)",
+        OptionType::Int, "64");
+    add("mysql-send-now",
+        "Protocol 2: write each pipelined request when it is sent, instead of batching until a reply is read",
+        OptionType::Bool, "off");
+    add("mysql-transport",
+        "Protocol 2: tcp, or rdma (the client's own queue pair; RoCE or InfiniBand by address)",
+        OptionType::String, "tcp");
+    add("mysql-rdma-local", "Protocol 2 over RDMA: the local address to connect from",
+        OptionType::String, "");
+    add("mysql-connections-per-socket",
+        "Protocol 2: MySQL connections sharing one socket or RDMA queue pair (multiplexing; 1: one each)",
+        OptionType::Int, "1");
+    add("mysql-rdma-frame",
+        "Protocol 2 over RDMA: message size in bytes, matching the server's roce_frame_size (0: default, 8192)",
+        OptionType::Int, "0");
+    add("mysql-rdma-send-depth", "Protocol 2 over RDMA: send buffers per connection (0: default, 8)",
+        OptionType::Int, "0");
+    add("mysql-rdma-recv-depth", "Protocol 2 over RDMA: receive buffers per connection (0: default, 8)",
+        OptionType::Int, "0");
     add("mysql-host", "MySQL host", OptionType::String, "127.0.0.1");
     add("mysql-port", "MySQL port", OptionType::String, "3306");
     add("mysql-user", "MySQL user", OptionType::String, "root");

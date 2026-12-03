@@ -167,6 +167,13 @@ bool IoRing::submit_send(int fd, const void* buffer, unsigned length, int flags,
     return true;
 }
 
+bool IoRing::submit_poll(int fd, unsigned mask, IoCompletion* completion) noexcept {
+    io_uring_sqe* sqe = acquire_sqe(completion);
+    if (sqe == nullptr) return false;
+    io_uring_prep_poll_add(sqe, fd, mask);
+    return true;
+}
+
 bool IoRing::submit_nop(IoCompletion* completion) noexcept {
     io_uring_sqe* sqe = acquire_sqe(completion);
     if (sqe == nullptr) return false;

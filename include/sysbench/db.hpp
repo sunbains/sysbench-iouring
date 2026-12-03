@@ -159,6 +159,28 @@ struct ConnectionOptions {
     std::string_view m_database;
     std::string_view m_socket_path;
     std::uint32_t m_protocol_version = 1;
+    // Protocol revision 2: the pipelined requests in flight to ask the server
+    // for (0 or 1: none), and whether each pipelined request is written as it
+    // is sent rather than batched until the next reply is read.
+    std::uint16_t m_pipeline_depth = 64;
+    bool m_send_now = false;
+    // Protocol revision 2: the client's own RDMA queue pair to m_host:m_port
+    // (RoCE or InfiniBand, as the address routes), optionally from
+    // m_rdma_local, instead of a TCP socket.
+    bool m_rdma = false;
+    std::string_view m_rdma_local{};
+    // RDMA buffers (0: the client library's default): the message size,
+    // which must match the server's, and send and receive buffers.
+    std::uint32_t m_rdma_frame = 0;
+    std::uint16_t m_rdma_send_depth = 0;
+    std::uint16_t m_rdma_recv_depth = 0;
+    // Protocol revision 2: connections sharing one socket (multiplexing);
+    // above 1, the client owns its socket (as with RDMA).
+    std::uint16_t m_connections_per_socket = 1;
+    // With shared sockets: the size of each worker's heap for the state of
+    // its connections' sockets, which outlives a connection and is reached
+    // from every worker that shares the socket.
+    std::uint64_t m_shared_heap_bytes = 0;
     std::uint32_t m_connect_timeout_ms = 5000;
     std::uint32_t m_max_packet_size = 16 * 1024 * 1024;
     TlsMode m_tls_mode = TlsMode::Disabled;
@@ -240,7 +262,14 @@ public:
     // directly); -1 when there is none.
     [[nodiscard]] virtual int native_socket() const noexcept { return -1; }
     virtual Task<Status> reconnect() = 0;
+    // Closes at once, without waiting: the server learns of it from the
+    // socket (or, on a shared socket, when that closes).
     virtual void close() noexcept = 0;
+    // Ends the connection in order: tells the server, then closes.
+    virtual Task<void> disconnect() {
+        close();
+        co_return;
+    }
     [[nodiscard]] virtual bool healthy() const noexcept = 0;
     [[nodiscard]] virtual std::string_view driver_name() const noexcept = 0;
 

@@ -68,6 +68,15 @@ struct IoCompletion {
     detail::PromiseBase* (*m_on_cqe)(IoCompletion*, int result, unsigned flags) = nullptr;
 };
 
+// I/O a runtime worker polls itself (see Runtime::add_idle_poll).
+struct IdlePoll {
+    int (*m_poll)(void*) = nullptr;
+    int (*m_arm)(void*) = nullptr;
+    void* m_context = nullptr;
+    int m_fd = -1;
+    IoCompletion m_completion{};
+};
+
 class IoRing {
 public:
     static constexpr unsigned kMaxRegisteredBuffers = 256;
@@ -148,6 +157,8 @@ public:
 
     // Returns the number of SQEs handed to the kernel in this call.
     bool submit_nop(IoCompletion* completion) noexcept;
+    // One-shot poll of `fd` (any fd, not a registered file) for `mask`.
+    bool submit_poll(int fd, unsigned mask, IoCompletion* completion) noexcept;
     // Chain the most recently prepared SQE to the next one (IOSQE_IO_LINK).
     void link_last() noexcept {
         if (m_last_sqe != nullptr) m_last_sqe->flags |= IOSQE_IO_LINK;

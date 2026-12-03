@@ -29,4 +29,5 @@ set_target_properties(mysql_v2_rust PROPERTIES IMPORTED_LOCATION "${MYSQL_V2_ARC
 add_dependencies(mysql_v2_rust mysql_v2_rust_build)
 target_sources(sysbench_core PRIVATE src/mysql_v2.cpp)
 target_compile_definitions(sysbench_core PUBLIC SYSBENCH_HAVE_MYSQL_V2=1)
-target_link_libraries(sysbench_core PRIVATE mysql_v2_rust ${CMAKE_DL_LIBS} m)
+# The client's RDMA transport (feature "rdma") uses the verbs libraries.
+target_link_libraries(sysbench_core PRIVATE mysql_v2_rust ibverbs rdmacm ${CMAKE_DL_LIBS} m)

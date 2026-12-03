@@ -10,6 +10,7 @@ path = "@CMAKE_CURRENT_SOURCE_DIR@/rust/mysql_v2/src/lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
-mysql-client-lib = { path = "@SYSBENCH_MYSQL_CLIENT_LIB_DIR@", default-features = false, features = ["tls"] }
+libc = "0.2"
+mysql-client-lib = { path = "@SYSBENCH_MYSQL_CLIENT_LIB_DIR@", default-features = false, features = ["tls", "rdma"] }
 
 [workspace]
