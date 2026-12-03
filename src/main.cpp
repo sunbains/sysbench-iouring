@@ -271,8 +271,11 @@ int main(int argc, char** argv) {
                                               connection_heap_bytes * 5 / 4 + 1024 * 1024,
                                       3ull << 30)
             : 0;
+    // A thread's Lua heap is granted half again as headroom (see
+    // lua_heap_capacity in lua_engine.cpp).
     const std::uint64_t io_bytes = static_cast<std::uint64_t>(threads) *
-                                       (96 * 1024 + lua_heap_bytes + connection_heap_bytes) +
+                                       (96 * 1024 + lua_heap_bytes + lua_heap_bytes / 2 +
+                                        connection_heap_bytes) +
                                    shared_heap_bytes * workers;
     const std::uint64_t worker_heap_bytes =
         choose_worker_heap(root.capacity(), main_heap_bytes, workers, io_bytes);

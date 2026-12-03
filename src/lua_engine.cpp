@@ -521,6 +521,13 @@ public:
     void set_session_resource(mem::MemoryResource& resource) noexcept {
         m_session_resource = &resource;
     }
+    /* The thread's Lua heap and what --lua-heap-size granted it: past 3/4 of
+    the grant a request first collects garbage; past the grant it fails. */
+    void set_lua_heap(mem::HeapArena& heap, std::uint64_t granted) noexcept {
+        m_lua_heap = &heap;
+        m_collect_past = static_cast<std::size_t>(granted / 4 * 3);
+        m_fail_past = static_cast<std::size_t>(granted);
+    }
 
     bool load(mem::String& error);
     bool install_options(mem::String& error);
@@ -657,6 +664,9 @@ private:
     Options* m_options;
     mem::BumpArena m_event_arena;
     mem::MemoryResource* m_session_resource = nullptr;
+    mem::HeapArena* m_lua_heap = nullptr;
+    std::size_t m_collect_past = SIZE_MAX;
+    std::size_t m_fail_past = SIZE_MAX;
     mem::ScopedAllocator m_event_scope;
     LuaRunOptions m_run_options;
     mem::String m_script_path;
@@ -682,6 +692,30 @@ private:
 // ---------------------------------------------------------------------------
 // Lua allocator + userdata helpers
 // ---------------------------------------------------------------------------
+
+/* CR_OUT_OF_MEMORY: a request that failed for want of memory, transiently. */
+constexpr int kOutOfMemoryCode = 2008;
+
+}  // namespace
+
+namespace {
+std::atomic<int> g_failing_requests{0};
+std::atomic<int> g_requests_before_failing{0};
+}  // namespace
+
+void testing::fail_requests(int skip, int count) noexcept {
+    g_requests_before_failing.store(skip, std::memory_order_relaxed);
+    g_failing_requests.store(count, std::memory_order_relaxed);
+}
+
+/* The Lua heap of a thread: what --lua-heap-size grants and half again, so
+that garbage is collected (perform_pending) before LuaJIT's allocator fails,
+which inside a compiled trace ends the process. */
+std::size_t lua_heap_capacity(std::uint64_t granted) noexcept {
+    return static_cast<std::size_t>(granted + granted / 2);
+}
+
+namespace {
 
 void* lua_allocate(void* user, void* pointer, std::size_t old_size,
                    std::size_t new_size) noexcept {
@@ -2330,7 +2364,40 @@ Task<bool> LuaVm::read_replies(LuaConnection* connection, std::uint32_t keep) {
 Task<int> LuaVm::perform_pending(lua_State* coroutine) {
     Pending action = m_pending;
     m_pending = Pending{};
+    /* The Lua heap past what --lua-heap-size grants (its headroom, see
+    lua_heap_capacity): garbage is collected now, before the request, rather
+    than when LuaJIT's own pacing gets to it; still over, the request fails
+    as transient exhaustion and the workload goes on. LuaJIT's allocator
+    failing inside a compiled trace would end the process instead. */
+    // The usual case: one load and one comparison.
+    if (m_lua_heap != nullptr && m_lua_heap->used() > m_collect_past) [[unlikely]] {
+        lua_gc(coroutine, LUA_GCCOLLECT, 0);
+        if (m_lua_heap->used() > m_fail_past) {
+            const db::Error exhausted(kOutOfMemoryCode, "HY000",
+                                      "out of memory (transient): the Lua heap is full; raise --lua-heap-size",
+                                      false);
+            if (action.m_connection != nullptr) {
+                action.m_connection->set_error(exhausted, true);
+            } else {
+                set_last_error(exhausted);
+            }
+            if (m_stats != nullptr && stats_enabled()) m_stats->record_error();
+            if (action.m_kind == PendingKind::Flush || action.m_kind == PendingKind::BulkInsert ||
+                action.m_kind == PendingKind::QueryStream) {
+                lua_pushboolean(coroutine, 0);
+            } else {
+                lua_pushnil(coroutine);
+            }
+            co_return 1;
+        }
+    }
     try {
+        if (g_failing_requests.load(std::memory_order_relaxed) > 0) [[unlikely]] {
+            if (g_requests_before_failing.fetch_sub(1, std::memory_order_relaxed) <= 0 &&
+                g_failing_requests.fetch_sub(1, std::memory_order_relaxed) > 0) {
+                throw std::bad_alloc();
+            }
+        }
         /* Anything but a pipelined send reads the connection's outstanding
         replies first: the next reply on the wire is theirs. */
         if (action.m_kind != PendingKind::QuerySend && action.m_kind != PendingKind::ExecuteSend &&
@@ -2574,6 +2641,24 @@ Task<int> LuaVm::perform_pending(lua_State* coroutine) {
             case PendingKind::None:
                 break;
         }
+    } catch (const std::bad_alloc&) {
+        // A heap of the request's ran out: the request fails, transiently;
+        // what it allocated is released as its scope unwinds.
+        const db::Error exhausted(kOutOfMemoryCode, "HY000",
+                                  "out of memory (transient): a request's memory could not be had", false);
+        if (action.m_connection != nullptr) {
+            action.m_connection->set_error(exhausted, true);
+        } else {
+            set_last_error(exhausted);
+        }
+        if (m_stats != nullptr && stats_enabled()) m_stats->record_error();
+        if (action.m_kind == PendingKind::Flush || action.m_kind == PendingKind::BulkInsert ||
+            action.m_kind == PendingKind::QueryStream) {
+            lua_pushboolean(coroutine, 0);
+        } else {
+            lua_pushnil(coroutine);
+        }
+        co_return 1;
     } catch (const std::exception& error) {
         if (action.m_connection != nullptr) {
             action.m_connection->set_error(db::Error(error.what(), 2027), false);
@@ -3042,7 +3127,7 @@ Task<void> LuaEngine::Impl::run_benchmark_worker(const LuaRunOptions& run_option
         Runtime& runtime = *Runtime::current();
         const int node = runtime.worker_numa_node(Runtime::current_worker_id());
         mem::HeapArena lua_heap(mem::global_root(),
-                                static_cast<std::size_t>(run_options.m_lua_heap_bytes),
+                                lua_heap_capacity(run_options.m_lua_heap_bytes),
                                 "lua", node);
         mem::HeapArena session_heap(
             mem::global_root(),
@@ -3051,6 +3136,7 @@ Task<void> LuaEngine::Impl::run_benchmark_worker(const LuaRunOptions& run_option
         LuaVm vm(lua_heap, *m_options, run_options, m_script_path,
                  m_command, m_argc, m_argv, index, thread_stats, control);
         vm.set_session_resource(session_heap);
+        vm.set_lua_heap(lua_heap, run_options.m_lua_heap_bytes);
         mem::String error{mem::Allocator<char>(&vm.resource())};
         if (!vm.load(error)) throw LuaFailure(error);
         if (!vm.install_options(error)) throw LuaFailure("failed to install options");
@@ -3093,7 +3179,7 @@ Task<void> LuaEngine::Impl::run_command_worker(const LuaRunOptions& run_options,
         Runtime& runtime = *Runtime::current();
         const int node = runtime.worker_numa_node(Runtime::current_worker_id());
         mem::HeapArena lua_heap(mem::global_root(),
-                                static_cast<std::size_t>(run_options.m_lua_heap_bytes),
+                                lua_heap_capacity(run_options.m_lua_heap_bytes),
                                 "lua", node);
         mem::HeapArena session_heap(
             mem::global_root(),
@@ -3102,6 +3188,7 @@ Task<void> LuaEngine::Impl::run_command_worker(const LuaRunOptions& run_options,
         LuaVm vm(lua_heap, *m_options, run_options, m_script_path,
                  m_command, m_argc, m_argv, index, nullptr, nullptr);
         vm.set_session_resource(session_heap);
+        vm.set_lua_heap(lua_heap, run_options.m_lua_heap_bytes);
         mem::String error{mem::Allocator<char>(&vm.resource())};
         if (!vm.load(error)) throw LuaFailure(error);
         if (!vm.install_options(error)) throw LuaFailure("failed to install options");

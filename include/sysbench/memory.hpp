@@ -130,6 +130,8 @@ public:
     void deallocate(void* ptr, std::size_t bytes,
                     std::size_t alignment = kDefaultAlignment) noexcept override;
     bool owns(const void* ptr) const noexcept override;
+    /// Bytes in use: one load, for a caller that checks often.
+    [[nodiscard]] std::size_t used() const noexcept { return m_used; }
     [[nodiscard]] ResourceStats stats() const noexcept override;
     [[nodiscard]] std::string_view name() const noexcept override { return m_name; }
 

@@ -1033,6 +1033,37 @@ TEST("MySQL v2 Lua RETURNING preserves rows and statement metadata with bounded 
 }
 #endif
 
+TEST("A request whose memory runs out fails as an ignorable error and the run goes on") {
+    MockMysqlServer server(MockAuth::Native);
+    REQUIRE(server.started());
+    mysql::register_driver();
+    mem::RootArena root(256 * 1024 * 1024);
+    mem::HeapArena main_heap(root, 64 * 1024 * 1024);
+    Options options(main_heap);
+    mem::String error{mem::Allocator<char>(&main_heap)};
+    LuaEngine engine(main_heap, options, SYSBENCH_LUA_DIR "/../tests/fixtures/lua_transient_oom_test.lua",
+                     "run", 0, nullptr);
+    REQUIRE(engine.load(error));
+    REQUIRE(engine.collect_options(error));
+    REQUIRE(engine.install_options(error));
+    Runtime runtime;
+    runtime.start(Runtime::Config{.m_workers = 1, .m_worker_heap_bytes = 8 * 1024 * 1024});
+    runtime.spawn(server.run());
+    const auto port_string = std::to_string(server.port());
+    LuaRunOptions run_options;
+    run_options.m_database.m_port = port_string;
+    run_options.m_events = 200;
+    run_options.m_time_seconds = 5;
+    run_options.m_report_interval = 0;
+    // Five requests (after the connect and the first events) fail as if
+    // their memory could not be had: each is an ignorable error (the event
+    // restarts), the worker and the run go on.
+    sb::testing::fail_requests(20, 5);
+    CHECK_EQ(engine.run(runtime, run_options), 0);
+    sb::testing::fail_requests(0, 0);
+    runtime.shutdown();
+}
+
 TEST("MySQL query throughput over a local mock server") {
     if (!::sb::test::perf_enabled()) return;
     MockMysqlServer server(MockAuth::Native);

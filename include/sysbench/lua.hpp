@@ -87,4 +87,11 @@ private:
     Impl* m_impl;
 };
 
+namespace testing {
+// Tests: after `skip` more requests, the next `count` a Lua state hands to its
+// connection fail as if their memory could not be had (std::bad_alloc where
+// they run).
+void fail_requests(int skip, int count) noexcept;
+}  // namespace testing
+
 }  // namespace sb
