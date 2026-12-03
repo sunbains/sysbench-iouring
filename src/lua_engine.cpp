@@ -228,6 +228,7 @@ enum class PendingKind {
     ExecuteSend,
     Flush,
     CloseStatement,
+    Disconnect,
     BulkInsert,
     Sleep,
     MoreEventsYield
@@ -298,6 +299,25 @@ struct LuaConnection {
     `depth` commands are outstanding.  Any other operation on the connection
     first reads every outstanding reply. */
     std::uint32_t m_pipeline_depth = 0;
+    /* When each outstanding pipelined request was sent, oldest first: replies
+    come back in send order, so each reply read takes the oldest, and the
+    difference is that request's round trip. (At most 256 are in flight.) */
+    std::array<std::chrono::steady_clock::time_point, 256> m_sent_at{};
+    std::uint32_t m_sent_head = 0;
+    std::uint32_t m_sent_count = 0;
+    void note_sent(std::chrono::steady_clock::time_point at) noexcept {
+        if (m_sent_count == m_sent_at.size()) return;
+        m_sent_at[(m_sent_head + m_sent_count) % m_sent_at.size()] = at;
+        ++m_sent_count;
+    }
+    // The send time of the request whose reply was just read, if known.
+    std::optional<std::chrono::steady_clock::time_point> take_sent() noexcept {
+        if (m_sent_count == 0) return std::nullopt;
+        const auto at = m_sent_at[m_sent_head];
+        m_sent_head = static_cast<std::uint32_t>((m_sent_head + 1) % m_sent_at.size());
+        --m_sent_count;
+        return at;
+    }
     /* The last query string's classification: scripts send the same
     (interned) Lua strings again and again, so it is computed once. */
     const char* m_classified_sql = nullptr;
@@ -1452,14 +1472,17 @@ int l_sql_connect(lua_State* L) {
 int l_sql_disconnect(lua_State* L) {
     return protected_call(L, [&] {
         auto* connection = check_handle<LuaConnection>(L, 1, kConnectionMeta);
-        if (connection->m_connection != nullptr) {
-            connection->m_connection->close();
-            connection->m_connection->destroy(*connection->m_resource);
-            connection->m_connection = nullptr;
+        if (connection->m_connection == nullptr) {
+            connection->m_closed = true;
+            lua_pushboolean(L, 1);
+            return 1;
         }
-        connection->m_closed = true;
-        lua_pushboolean(L, 1);
-        return 1;
+        // Ending a connection tells the server, which is I/O: it yields.
+        LuaVm* vm = current_vm(L);
+        vm->m_pending = Pending{};
+        vm->m_pending.m_kind = PendingKind::Disconnect;
+        vm->m_pending.m_connection = connection;
+        return lua_yield(L, 0);
     });
 }
 
@@ -1507,8 +1530,15 @@ int l_sql_query_stream(lua_State* L) {
 int l_sql_pipeline(lua_State* L) {
     return protected_call(L, [&] {
         auto* connection = check_handle<LuaConnection>(L, 1, kConnectionMeta);
-        connection->m_pipeline_depth = static_cast<std::uint32_t>(
+        auto depth = static_cast<std::uint32_t>(
             std::clamp<lua_Integer>(luaL_checkinteger(L, 2), 0, 256));
+        // No deeper than the server lets the connection run ahead: past its
+        // window every send would first wait for a reply.
+        if (connection->m_connection != nullptr) {
+            const std::uint32_t window = connection->m_connection->pipeline_window();
+            if (window != 0 && depth > window) depth = window;
+        }
+        connection->m_pipeline_depth = depth;
         lua_pushboolean(L, 1);
         return 1;
     });
@@ -1812,6 +1842,29 @@ int execute_core(LuaVm* vm, LuaStatement* statement) {
         }
         if (owner->m_error_kind != 0) [[unlikely]] owner->clear_error();
         return kDone;
+    }
+    /* A pipelined execute with room in the window only joins the batch the
+    client is building: done here, without yielding. A full window, or a
+    client that must reach its transport, takes the yielding path. */
+    if (owner->m_pipeline_depth > 1 &&
+        owner->m_connection->pending_replies() < owner->m_pipeline_depth) [[likely]] {
+        bind_values(*statement, statement->m_values);
+        db::Error& error = vm->scratch_error();
+        const auto sent_at = Clock::now();
+        const int sent = statement->m_statement->try_send_execute(
+            std::span<const db::BindValue>(statement->m_values, statement->m_parameter_count), error);
+        if (sent > 0) [[likely]] {
+            owner->note_sent(sent_at);
+            if (stats != nullptr) stats->use_request_latency();
+            if (owner->m_error_kind != 0) [[unlikely]] owner->clear_error();
+            current_result(*owner, vm->result_resource()).begin();
+            return kDone;
+        }
+        if (sent < 0) [[unlikely]] {
+            owner->set_error(error, vm->is_ignorable(error.code()));
+            if (recording) stats->record_error();
+            return kFailed;
+        }
     }
     vm->m_pending = Pending{};
     vm->m_pending.m_kind =
@@ -2246,13 +2299,30 @@ namespace sb {
 namespace {
 
 Task<bool> LuaVm::read_replies(LuaConnection* connection, std::uint32_t keep) {
+    /* A run of replies is read in one step. Each request's latency runs from
+    its own send to the moment the run it completed in was read: replies
+    that arrived together are stamped together, so a request's latency
+    includes waiting for the rest of its run, which is what the script sees. */
     while (connection->m_connection->pending_replies() > keep) {
-        auto status = co_await connection->m_connection->read_reply(result_resource());
+        const std::uint32_t before = connection->m_connection->pending_replies();
+        auto status = co_await connection->m_connection->read_replies(keep, result_resource());
+        const std::uint32_t read = before - connection->m_connection->pending_replies();
+        const bool record = m_stats != nullptr && stats_enabled();
+        const auto now = Clock::now();
+        for (std::uint32_t index = 0; index < read; ++index) {
+            const auto sent = connection->take_sent();
+            if (!sent || !record) continue;
+            const auto round_trip =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now - *sent).count();
+            m_stats->record_request_latency(round_trip < 0 ? 0 : static_cast<std::uint64_t>(round_trip));
+        }
+        if (connection->m_connection->pending_replies() == 0) connection->m_sent_count = 0;
         if (status.is_err()) {
             connection->set_error(status.error(), is_ignorable(status.error().code()));
             if (m_stats != nullptr && stats_enabled()) m_stats->record_error();
             co_return false;
         }
+        if (read == 0) break;
     }
     co_return true;
 }
@@ -2264,7 +2334,8 @@ Task<int> LuaVm::perform_pending(lua_State* coroutine) {
         /* Anything but a pipelined send reads the connection's outstanding
         replies first: the next reply on the wire is theirs. */
         if (action.m_kind != PendingKind::QuerySend && action.m_kind != PendingKind::ExecuteSend &&
-            action.m_kind != PendingKind::Reconnect && action.m_connection != nullptr &&
+            action.m_kind != PendingKind::Reconnect && action.m_kind != PendingKind::Disconnect &&
+            action.m_connection != nullptr &&
             action.m_connection->m_connection != nullptr &&
             action.m_connection->m_connection->pending_replies() != 0) {
             if (!co_await read_replies(action.m_connection, 0)) {
@@ -2286,10 +2357,11 @@ Task<int> LuaVm::perform_pending(lua_State* coroutine) {
                 LuaConnection* connection = action.m_connection;
                 const std::uint32_t depth = connection->m_pipeline_depth;
                 if (connection->m_connection->pending_replies() >= depth &&
-                    !co_await read_replies(connection, depth - 1)) {
+                    !co_await read_replies(connection, depth / 2)) {
                     lua_pushnil(coroutine);
                     co_return 1;
                 }
+                const auto sent_at = Clock::now();
                 auto status = co_await connection->m_connection->send_query(
                     action.m_sql, result_resource());
                 if (status.is_err()) {
@@ -2298,6 +2370,8 @@ Task<int> LuaVm::perform_pending(lua_State* coroutine) {
                     lua_pushnil(coroutine);
                     co_return 1;
                 }
+                connection->note_sent(sent_at);
+                if (m_stats != nullptr) m_stats->use_request_latency();
                 connection->clear_error();
                 push_result(coroutine, *connection, db::ResultSet(result_resource()));
                 co_return 1;
@@ -2307,12 +2381,13 @@ Task<int> LuaVm::perform_pending(lua_State* coroutine) {
                 LuaConnection* connection = statement->m_connection;
                 const std::uint32_t depth = connection->m_pipeline_depth;
                 if (connection->m_connection->pending_replies() >= depth &&
-                    !co_await read_replies(connection, depth - 1)) {
+                    !co_await read_replies(connection, depth / 2)) {
                     lua_pushnil(coroutine);
                     co_return 1;
                 }
                 db::BindValue values[64];
                 bind_values(*statement, values);
+                const auto sent_at = Clock::now();
                 auto status = co_await statement->m_statement->send_execute(
                     std::span<const db::BindValue>(values, statement->m_parameter_count),
                     result_resource());
@@ -2322,6 +2397,8 @@ Task<int> LuaVm::perform_pending(lua_State* coroutine) {
                     lua_pushnil(coroutine);
                     co_return 1;
                 }
+                connection->note_sent(sent_at);
+                if (m_stats != nullptr) m_stats->use_request_latency();
                 connection->clear_error();
                 push_result(coroutine, *connection, db::ResultSet(result_resource()));
                 co_return 1;
@@ -2447,6 +2524,21 @@ Task<int> LuaVm::perform_pending(lua_State* coroutine) {
                     // The connection is already unusable; mark it closed locally.
                 }
                 statement->m_closed = true;
+                lua_pushboolean(coroutine, 1);
+                co_return 1;
+            }
+            case PendingKind::Disconnect: {
+                LuaConnection* connection = action.m_connection;
+                if (connection->m_connection != nullptr) {
+                    try {
+                        co_await connection->m_connection->disconnect();
+                    } catch (const db::Error&) {
+                        connection->m_connection->close();
+                    }
+                    connection->m_connection->destroy(*connection->m_resource);
+                    connection->m_connection = nullptr;
+                }
+                connection->m_closed = true;
                 lua_pushboolean(coroutine, 1);
                 co_return 1;
             }
@@ -2822,6 +2914,18 @@ void print_histogram(const StatsSnapshot& snapshot) {
         std::println("    (no samples)");
         return;
     }
+    // The upper bound of the bin holding the given fraction of samples.
+    const auto at = [&](double fraction) {
+        const auto wanted = static_cast<std::uint64_t>(fraction * static_cast<double>(total));
+        std::uint64_t seen = 0;
+        for (std::size_t bin = 0; bin < LatencyHistogram::kBins; ++bin) {
+            seen += snapshot.m_histogram.m_counts[bin];
+            if (seen > wanted) return LatencyHistogram::bin_upper_bound_seconds(bin) * 1000.0;
+        }
+        return LatencyHistogram::bin_upper_bound_seconds(LatencyHistogram::kBins - 1) * 1000.0;
+    };
+    std::println("    p50: {:.3f} ms  p90: {:.3f} ms  p99: {:.3f} ms  p99.9: {:.3f} ms",
+                 at(0.50), at(0.90), at(0.99), at(0.999));
     std::uint64_t cumulative = 0;
     int printed = 0;
     for (std::size_t bin = 0; bin < LatencyHistogram::kBins; ++bin) {

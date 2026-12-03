@@ -60,7 +60,10 @@ cmake -S . -B build -DSYSBENCH_MYSQL_V2=ON \
 cmake --build build -j
 ```
 
-`-DSYSBENCH_MYSQL_V2=OFF` builds without Rust. Cargo artifacts and compiler
+`-DSYSBENCH_MYSQL_V2=OFF` (the default) builds without Rust. With it `ON` but no cargo, or no
+mysql-client-lib tree that has multiplexing and RDMA support, the configure step warns and
+builds without protocol 2 as well; `--mysql-protocol=2` then fails at connect with a message
+that says so. Cargo artifacts and compiler
 scratch files for the bridge are kept under the build directory.
 
 ## Test

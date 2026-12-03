@@ -694,6 +694,20 @@ public:
         co_await write_plain(source.data(), source.size());
     }
 
+    [[nodiscard]] int blocking_fd() const noexcept override {
+        return synchronous() ? m_fd : -1;
+    }
+
+    std::size_t take_buffered(std::span<std::byte> destination) noexcept override {
+        const auto count = std::min(destination.size(), m_read_available);
+        if (count == 0) return 0;
+        std::memcpy(destination.data(),
+                    static_cast<std::byte*>(m_read_buffer.data()) + m_read_position, count);
+        m_read_position += count;
+        m_read_available -= count;
+        return count;
+    }
+
     void destroy(mem::MemoryResource& resource) noexcept override {
         mem::destroy(resource, this);
     }

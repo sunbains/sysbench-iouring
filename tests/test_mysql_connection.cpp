@@ -1022,6 +1022,9 @@ TEST("MySQL v2 Lua RETURNING preserves rows and statement metadata with bounded 
         run_options.m_events = 200;
         run_options.m_time_seconds = 5;
         run_options.m_report_interval = 0;
+        // The protocol 2 client runs on a stack of its own (256 KiB) carved
+        // from the connection's heap, as --connection-heap-size sizes it.
+        run_options.m_connection_heap_bytes = 512 * 1024;
         CHECK_EQ(engine.run(runtime, run_options), 0);
         CHECK(runtime.worker_heap_stats(0).m_used < 4 * 1024 * 1024);
         CHECK_EQ(server.v2_sessions(), 1u);

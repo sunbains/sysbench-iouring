@@ -182,6 +182,58 @@ struct alignas(4096) Runtime::Worker {
     std::uint32_t m_napi_us = 0;
     // Requests issued and not yet reaped.
     std::uint32_t m_in_flight = 0;
+    // I/O this worker polls itself (see IdlePoll), allocated once.
+    static constexpr std::uint32_t kMaxIdlePolls = 256;
+    IdlePoll* m_idle_polls[kMaxIdlePolls]{};
+    std::uint32_t m_idle_poll_count = 0;
+
+    bool add_idle_poll(IdlePoll* poll) noexcept {
+        if (m_idle_poll_count == kMaxIdlePolls) return false;
+        m_idle_polls[m_idle_poll_count++] = poll;
+        return true;
+    }
+
+    // Polls this worker's own I/O; resumes the tasks whose I/O is ready.
+    bool run_idle_polls() noexcept {
+        bool woke = false;
+        for (std::uint32_t index = 0; index < m_idle_poll_count;) {
+            IdlePoll* poll = m_idle_polls[index];
+            if (poll->m_poll(poll->m_context) != 0) {
+                m_idle_polls[index] = m_idle_polls[--m_idle_poll_count];
+                push_ready(poll->m_completion.m_task);
+                woke = true;
+            } else {
+                ++index;
+            }
+        }
+        return woke;
+    }
+
+    /* About to sleep in the kernel: each idle poll with an fd is armed and
+    its fd polled through the ring (its CQE resumes the task); one that is
+    ready meanwhile runs now. True when the worker must not sleep: a task
+    was made ready, or a poll without an fd is still waiting. */
+    bool arm_idle_polls() noexcept {
+        bool stay = false;
+        for (std::uint32_t index = 0; index < m_idle_poll_count;) {
+            IdlePoll* poll = m_idle_polls[index];
+            if (poll->m_fd < 0) {
+                stay = true;
+                ++index;
+                continue;
+            }
+            m_idle_polls[index] = m_idle_polls[--m_idle_poll_count];
+            if (poll->m_arm(poll->m_context) != 0 ||
+                !m_ring->submit_poll(poll->m_fd, POLLIN, &poll->m_completion)) {
+                push_ready(poll->m_completion.m_task);
+                stay = true;
+                continue;
+            }
+            poll->m_completion.m_kind = WaitKind::Reply;
+            issued(&poll->m_completion);
+        }
+        return stay;
+    }
 #if defined(SYSBENCH_TURNAROUND)
     /* Client turnaround: TSC from reaping an awaited reply to the next
     submission that carries new requests (our code's share of a round trip). */
@@ -499,7 +551,13 @@ public:
         tasks than workers).  Oversubscribed, another task is always about to
         be runnable, so a worker never spins: it blocks in one kernel wait that
         also submits its batch. */
-        const bool may_spin = m_runtime->m_undersubscribed.load(std::memory_order_relaxed);
+        /* A worker that owns queues it polls itself (RDMA completions) is
+        the exception: nothing reaches them without it, and handing them to
+        the kernel means an interrupt and a wake, several times the reply
+        they are waiting for.  It polls for the expected wait however many
+        tasks it has. */
+        const bool may_spin = m_runtime->m_undersubscribed.load(std::memory_order_relaxed) ||
+                              m_idle_poll_count != 0;
         const std::uint64_t budget = may_spin ? expected_wait_cycles() : 0;
         if (m_ring->napi_enabled()) {
             const auto busy_us = static_cast<std::uint32_t>(
@@ -511,7 +569,7 @@ public:
         } else if (may_spin) {
             const std::uint64_t start = tsc_now();
             for (std::uint32_t spins = 1;; ++spins) {
-                if (poll_io() || have_work()) return;
+                if (poll_io() || run_idle_polls() || have_work()) return;
                 if ((spins & 63) == 0) {
                     const std::uint64_t now = tsc_now();
                     if (now - start >= budget) break;
@@ -527,6 +585,9 @@ public:
             limit = std::min(limit, std::chrono::duration_cast<std::chrono::nanoseconds>(
                                         m_timer_head->m_wake_at - now));
         }
+        /* Its own I/O goes to the kernel only now; anything ready meanwhile,
+        or a wait without an fd, keeps the worker out of it. */
+        if (m_idle_poll_count != 0 && arm_idle_polls()) return;
         __kernel_timespec timeout{.tv_sec = static_cast<long long>(limit.count() / 1'000'000'000),
                                   .tv_nsec = static_cast<long long>(limit.count() % 1'000'000'000)};
         /* Wait for one completion more than there are unawaited sends in
@@ -706,6 +767,7 @@ public:
             } else {
                 (void)poll_io();
             }
+            if (m_idle_poll_count != 0) (void)run_idle_polls();
             /* Tasks resumed while reaping may have finished: retire them now,
             or a worker could go idle holding the last outstanding task. */
             process_completed();
@@ -715,7 +777,7 @@ public:
             if (m_exiting.load(std::memory_order_acquire)) break;
             if (timer_due(Clock::now())) continue;
 
-            if (m_in_flight != 0) {
+            if (m_in_flight != 0 || m_idle_poll_count != 0) {
                 wait_io();
             } else {
                 wait_idle();
@@ -896,6 +958,29 @@ int Runtime::spawn_numa_node(std::uint32_t worker) const {
 IoRing* Runtime::current_ring() noexcept {
     auto* worker = static_cast<Worker*>(detail::tls_worker);
     return worker != nullptr && worker->m_ring ? &*worker->m_ring : nullptr;
+}
+
+bool Runtime::add_idle_poll(IdlePoll* poll) noexcept {
+    auto* worker = static_cast<Worker*>(detail::tls_worker);
+    if (worker == nullptr) detail::no_runtime();
+    return worker->add_idle_poll(poll);
+}
+
+bool Runtime::submit_poll(int fd, unsigned mask, IoCompletion* completion) noexcept {
+    auto* worker = static_cast<Worker*>(detail::tls_worker);
+    if (worker == nullptr) detail::no_runtime();
+    if (!worker->m_ring->submit_poll(fd, mask, completion)) return false;
+    worker->issued(completion);
+    return true;
+}
+
+void Runtime::resume_on(std::uint32_t worker, detail::PromiseBase* task) noexcept {
+    auto* current = static_cast<Worker*>(detail::tls_worker);
+    if (current != nullptr && current->m_id == worker) {
+        current->push_ready(task);
+        return;
+    }
+    m_workers[worker].push_injected(task);
 }
 
 void Runtime::io_issued(IoCompletion* completion) noexcept {

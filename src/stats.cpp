@@ -216,10 +216,28 @@ void ThreadStats::begin_event(std::chrono::steady_clock::time_point start) noexc
 
 void ThreadStats::end_event(std::chrono::steady_clock::time_point end,
                             bool error) noexcept {
+    if (m_request_latency) {
+        bump(m_events, 1);
+        if (error) bump(m_errors, 1);
+        return;
+    }
     const auto latency = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              end - m_event_start)
                              .count();
     record_event_latency(latency < 0 ? 0 : static_cast<std::uint64_t>(latency), error);
+}
+
+void ThreadStats::record_request_latency(std::uint64_t nanoseconds) noexcept {
+    bump(m_latency_sum_ns, nanoseconds);
+    m_latency.record(nanoseconds);
+    if (nanoseconds > m_max_local) {
+        m_max_local = nanoseconds;
+        m_latency_max_ns.store(nanoseconds, std::memory_order_relaxed);
+    }
+    if (nanoseconds < m_min_local) {
+        m_min_local = nanoseconds;
+        m_latency_min_ns.store(nanoseconds, std::memory_order_relaxed);
+    }
 }
 
 void ThreadStats::record_event_latency(std::uint64_t nanoseconds,

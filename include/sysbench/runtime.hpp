@@ -33,6 +33,7 @@
 namespace sb {
 
 struct IoCompletion;
+struct IdlePoll;
 class IoRing;
 
 class Runtime;
@@ -110,6 +111,23 @@ public:
     // A task starts / stops waiting on a request that was issued earlier
     // (a multishot receive): the wait is timed like an awaited request.
     static void wait_started(IoCompletion* completion) noexcept;
+
+    // I/O the worker polls itself (an RDMA completion queue): a waiting task
+    // leaves one, and its worker calls `poll` from its own loop (between
+    // batches and while it spins), resuming the task when it returns
+    // nonzero, with no system call. Only before the worker sleeps in the
+    // kernel does it call `arm` (nonzero: ready already) and poll `fd`
+    // through its ring, whose completion resumes the task. Without an fd
+    // (fd < 0: the completion is moments away), the worker does not sleep
+    // while it waits. Lives in the waiting coroutine's frame.
+    // Leaves `poll` with the calling worker for the current task: false
+    // when its list is full (the caller then arms and polls `fd` itself).
+    [[nodiscard]] static bool add_idle_poll(IdlePoll* poll) noexcept;
+    // A one-shot poll of `fd` for `mask` on the calling worker's ring, whose
+    // completion resumes `completion->m_task`.
+    [[nodiscard]] static bool submit_poll(int fd, unsigned mask, IoCompletion* completion) noexcept;
+    // Makes `task`, suspended on `worker`, runnable there: from any thread.
+    void resume_on(std::uint32_t worker, detail::PromiseBase* task) noexcept;
     static void wait_finished(IoCompletion* completion) noexcept;
     [[nodiscard]] static IoCompletion* acquire_send_completion();
     static void release_send_completion(IoCompletion* completion) noexcept;

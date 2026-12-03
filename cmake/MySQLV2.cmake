@@ -1,8 +1,23 @@
-find_program(SYSBENCH_CARGO cargo REQUIRED)
+# Protocol revision 2 is optional: it needs cargo and a mysql-client-lib
+# source tree with that library's multiplexing and RDMA support. Without
+# either, sysbench builds with the C++ client alone (protocol 1), and
+# --mysql-protocol=2 fails at connect with a message that says so.
+find_program(SYSBENCH_CARGO cargo)
 get_filename_component(SYSBENCH_MYSQL_CLIENT_LIB_DIR
     "${SYSBENCH_MYSQL_CLIENT_LIB_DIR}" ABSOLUTE)
-if(NOT EXISTS "${SYSBENCH_MYSQL_CLIENT_LIB_DIR}/Cargo.toml")
-    message(FATAL_ERROR "SYSBENCH_MYSQL_CLIENT_LIB_DIR must contain mysql-client-lib/Cargo.toml")
+if(NOT SYSBENCH_CARGO)
+    message(WARNING "SYSBENCH_MYSQL_V2 is ON but cargo was not found: building without protocol 2")
+    set(SYSBENCH_MYSQL_V2 OFF)
+    return()
+endif()
+if(NOT EXISTS "${SYSBENCH_MYSQL_CLIENT_LIB_DIR}/Cargo.toml" OR
+   NOT EXISTS "${SYSBENCH_MYSQL_CLIENT_LIB_DIR}/src/mux.rs" OR
+   NOT EXISTS "${SYSBENCH_MYSQL_CLIENT_LIB_DIR}/src/rdma.rs")
+    message(WARNING "SYSBENCH_MYSQL_V2 is ON but ${SYSBENCH_MYSQL_CLIENT_LIB_DIR} is not a "
+        "mysql-client-lib tree with multiplexing and RDMA support "
+        "(set SYSBENCH_MYSQL_CLIENT_LIB_DIR): building without protocol 2")
+    set(SYSBENCH_MYSQL_V2 OFF)
+    return()
 endif()
 
 set(MYSQL_V2_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/mysql-v2")
@@ -29,4 +44,5 @@ set_target_properties(mysql_v2_rust PROPERTIES IMPORTED_LOCATION "${MYSQL_V2_ARC
 add_dependencies(mysql_v2_rust mysql_v2_rust_build)
 target_sources(sysbench_core PRIVATE src/mysql_v2.cpp)
 target_compile_definitions(sysbench_core PUBLIC SYSBENCH_HAVE_MYSQL_V2=1)
-target_link_libraries(sysbench_core PRIVATE mysql_v2_rust ${CMAKE_DL_LIBS} m)
+# The client's RDMA transport (feature "rdma") uses the verbs libraries.
+target_link_libraries(sysbench_core PRIVATE mysql_v2_rust ibverbs rdmacm ${CMAKE_DL_LIBS} m)

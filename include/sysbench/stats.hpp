@@ -70,6 +70,11 @@ public:
     void begin_event(std::chrono::steady_clock::time_point start) noexcept;
     void end_event(std::chrono::steady_clock::time_point end, bool error) noexcept;
     void record_event_latency(std::uint64_t nanoseconds, bool error) noexcept;
+    // Pipelined requests: latency is each request's round trip (send to
+    // reply), recorded as its reply is read; events then count, but do not
+    // time, the script's event() calls.
+    void use_request_latency() noexcept { m_request_latency = true; }
+    void record_request_latency(std::uint64_t nanoseconds) noexcept;
     void record_query(QueryKind kind, std::uint64_t bytes_read = 0,
                       std::uint64_t bytes_written = 0) noexcept;
     void record_error() noexcept;
@@ -117,6 +122,7 @@ public:
     }
 
 private:
+    bool m_request_latency = false;
     std::atomic<std::uint64_t> m_events{0};
     std::atomic<std::uint64_t> m_reads{0};
     std::atomic<std::uint64_t> m_writes{0};

@@ -107,7 +107,8 @@ MemoryDefaults prescan_memory(int argc, char** argv) {
     size it simply covers every connection's heap plus the workers. */
     if (!explicit_size) {
         const std::uint64_t needed =
-            threads * (connection_heap + 96 * 1024) * 5 / 4 + 4ull * 1024 * 1024 * 1024;
+            threads * (connection_heap + 96 * 1024) * 5 / 4 +
+            threads * connection_heap * 5 / 4 /* shared sockets' heaps */ + 4ull * 1024 * 1024 * 1024;
         result.m_bytes = std::max(result.m_bytes, needed);
     }
     if (result.m_bytes < 64ull * 1024 * 1024) result.m_bytes = 64ull * 1024 * 1024;
@@ -261,8 +262,18 @@ int main(int argc, char** argv) {
         1024, options.as_size("lua-heap-size", 1024ull * 1024));
     const std::uint64_t connection_heap_bytes = std::max<std::uint64_t>(
         1024, options.as_size("connection-heap-size", 8 * 1024));
+    /* Connections that share sockets keep their client state in a heap per
+    worker (the sockets' state is reached from every worker sharing them):
+    each holds what its connections' own heaps would. */
+    const std::uint64_t shared_heap_bytes =
+        options.as_int("mysql-connections-per-socket", 1) > 1
+            ? std::min<std::uint64_t>((static_cast<std::uint64_t>(threads) + workers - 1) / workers *
+                                              connection_heap_bytes * 5 / 4 + 1024 * 1024,
+                                      3ull << 30)
+            : 0;
     const std::uint64_t io_bytes = static_cast<std::uint64_t>(threads) *
-                                   (96 * 1024 + lua_heap_bytes + connection_heap_bytes);
+                                       (96 * 1024 + lua_heap_bytes + connection_heap_bytes) +
+                                   shared_heap_bytes * workers;
     const std::uint64_t worker_heap_bytes =
         choose_worker_heap(root.capacity(), main_heap_bytes, workers, io_bytes);
     const std::uint64_t required =
@@ -298,6 +309,42 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
     database.m_protocol_version = static_cast<std::uint32_t>(protocol_version);
+    const auto pipeline_depth = options.as_int("mysql-pipeline-depth", 64);
+    if (pipeline_depth < 0 || pipeline_depth > 256) {
+        std::println(stderr, "sysbench: --mysql-pipeline-depth must be 0..256");
+        sb::mem::destroy(main_heap, engine);
+        return EXIT_FAILURE;
+    }
+    database.m_pipeline_depth = static_cast<std::uint16_t>(pipeline_depth);
+    database.m_send_now = options.as_bool("mysql-send-now", false);
+    const auto transport = options.as_string("mysql-transport", "tcp");
+    if (transport != "tcp" && transport != "rdma") {
+        std::println(stderr, "sysbench: --mysql-transport must be tcp or rdma");
+        sb::mem::destroy(main_heap, engine);
+        return EXIT_FAILURE;
+    }
+    database.m_rdma = transport == "rdma";
+    if (database.m_rdma && database.m_protocol_version != 2) {
+        std::println(stderr, "sysbench: --mysql-transport=rdma needs --mysql-protocol=2");
+        sb::mem::destroy(main_heap, engine);
+        return EXIT_FAILURE;
+    }
+    const auto rdma_local = options.as_string("mysql-rdma-local", "");
+    database.m_rdma_local = rdma_local;
+    database.m_connections_per_socket = static_cast<std::uint16_t>(
+        std::clamp<std::int64_t>(options.as_int("mysql-connections-per-socket", 1), 1, 64));
+    database.m_shared_heap_bytes = shared_heap_bytes;
+    if (database.m_connections_per_socket > 1 && database.m_protocol_version != 2) {
+        std::println(stderr, "sysbench: --mysql-connections-per-socket needs --mysql-protocol=2");
+        sb::mem::destroy(main_heap, engine);
+        return EXIT_FAILURE;
+    }
+    database.m_rdma_frame = static_cast<std::uint32_t>(
+        std::clamp<std::int64_t>(options.as_int("mysql-rdma-frame", 0), 0, 1 << 20));
+    database.m_rdma_send_depth = static_cast<std::uint16_t>(
+        std::clamp<std::int64_t>(options.as_int("mysql-rdma-send-depth", 0), 0, 1024));
+    database.m_rdma_recv_depth = static_cast<std::uint16_t>(
+        std::clamp<std::int64_t>(options.as_int("mysql-rdma-recv-depth", 0), 0, 1024));
     database.m_connect_timeout_ms = 5000;
     database.m_steer_rx = options.as_bool("nic-steering", false) && options.as_bool("pin-workers", true);
     const auto ssl_mode = options.as_string("mysql-ssl", "off");
