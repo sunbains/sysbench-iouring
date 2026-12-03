@@ -92,6 +92,8 @@ enum SbV2Operation : uint32_t {
     SB_V2_READ_REPLY,       // the oldest pipelined reply's status
     SB_V2_QUERY_STREAM,     // `total` copies of sql, `depth` in flight
     SB_V2_QUIT,             // tells the server; the client is then only dropped
+    SB_V2_READ_REPLIES,     // the oldest replies, until `depth` are left unread
+    SB_V2_TRY_SEND_EXECUTE, // as SEND_EXECUTE if it only batches; `total` = whether it did
 };
 struct SbV2Command {
     uint32_t operation;

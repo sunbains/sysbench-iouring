@@ -515,6 +515,19 @@ struct Replies {
     stream_failure: Option<ServerError>,
 }
 
+impl Replies {
+    /// The reply to request `id`. Ids are handed out in order and replies
+    /// are kept in send order, so it sits `id - front id` from the front.
+    fn reply_mut(&mut self, id: u64) -> Option<&mut Reply> {
+        let front = self.replies.front()?.id;
+        let index = id.checked_sub(front)? as usize;
+        match self.replies.get(index) {
+            Some(reply) if reply.id == id => self.replies.get_mut(index),
+            _ => self.replies.iter_mut().find(|reply| reply.id == id),
+        }
+    }
+}
+
 impl Completions<CallbackTransport> for Replies {
     fn complete(&mut self, done: Completion<'_, CallbackTransport>) -> mysql_client::Result<()> {
         // Rows nobody reads are skipped as their stream drops.
@@ -529,7 +542,7 @@ impl Completions<CallbackTransport> for Replies {
             }
             return Ok(());
         }
-        if let Some(reply) = self.replies.iter_mut().find(|reply| reply.id == done.id.0) {
+        if let Some(reply) = self.reply_mut(done.id.0) {
             if reply.failure.is_none() && !reply.canceled {
                 reply.failure = failure;
                 reply.canceled = canceled;
@@ -541,7 +554,7 @@ impl Completions<CallbackTransport> for Replies {
     fn finished(&mut self, id: RequestId) {
         if self.streaming {
             self.stream_finished += 1;
-        } else if let Some(reply) = self.replies.iter_mut().find(|reply| reply.id == id.0) {
+        } else if let Some(reply) = self.reply_mut(id.0) {
             reply.finished = true;
         }
     }
@@ -613,6 +626,29 @@ impl Session {
         sent
     }
 
+    /// As `send`, but only batches: false, with nothing done, when sending
+    /// would touch the transport now.
+    fn try_send(&mut self, request: Request<'_>) -> mysql_client::Result<bool> {
+        let id = self.next_id;
+        let pipeline = self.pipeline()?;
+        pipeline.handler_mut().replies.push_back(Reply {
+            id,
+            failure: None,
+            canceled: false,
+            finished: false,
+        });
+        match pipeline.try_submit(RequestId(id), request, Order::BeforeContinue) {
+            Ok(true) => {
+                self.next_id += 1;
+                Ok(true)
+            }
+            other => {
+                pipeline.handler_mut().replies.pop_back();
+                other
+            }
+        }
+    }
+
     /// The oldest reply sent and not yet read.
     fn read_reply(&mut self) -> mysql_client::Result<()> {
         let pipeline = self
@@ -637,6 +673,42 @@ impl Session {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Reads the oldest replies until at most `keep` are left unread, in
+    /// one go: the requests batched are sent once, and completions are
+    /// taken as they come. Stops at the first reply that failed (that
+    /// reply is read; the ones after it stay).
+    fn read_replies(&mut self, keep: u32) -> mysql_client::Result<()> {
+        while self.pending() > keep {
+            let pipeline = self
+                .pipeline
+                .as_mut()
+                .ok_or(Error::Protocol("no pipelined reply is pending"))?;
+            // How many of those to read have not completed yet.
+            let to_read = pipeline.handler().replies.len() - keep as usize;
+            let unfinished = pipeline
+                .handler()
+                .replies
+                .iter()
+                .take(to_read)
+                .filter(|reply| !reply.finished)
+                .count();
+            if unfinished != 0 && pipeline.wait(unfinished)? == 0 {
+                return Err(Error::Protocol("a pipelined reply never arrived"));
+            }
+            let replies = &mut pipeline.handler_mut().replies;
+            while replies.len() > keep as usize && replies.front().is_some_and(|reply| reply.finished) {
+                match replies.pop_front() {
+                    Some(Reply { failure: Some(error), .. }) => return Err(Error::Server(error)),
+                    Some(Reply { canceled: true, .. }) => {
+                        return Err(Error::Protocol("the pipelined request was canceled"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `total` copies of `sql`, at most `depth` in flight, unordered; their
@@ -689,7 +761,14 @@ fn with_values<R>(
         2 => ValueRef::Double(parameter.real),
         _ => ValueRef::Bytes(unsafe { parameter.bytes.slice() }),
     };
-    if parameters.len() <= 64 {
+    // A few parameters is the usual case: no need to set up 64 slots for it.
+    if parameters.len() <= 8 {
+        let mut values = [ValueRef::Null; 8];
+        for (slot, parameter) in values.iter_mut().zip(parameters) {
+            *slot = value(parameter);
+        }
+        run(&values[..parameters.len()])
+    } else if parameters.len() <= 64 {
         let mut values = [ValueRef::Null; 64];
         for (slot, parameter) in values.iter_mut().zip(parameters) {
             *slot = value(parameter);
@@ -1005,6 +1084,23 @@ unsafe fn dispatch(command: &mut Command) -> mysql_client::Result<()> {
         // Quit: drains any pipeline, then tells the server. Dropping the
         // client afterwards does no I/O.
         9 => session.client().send_quit(),
+        // A pipelined execute, if it can simply be batched: `total` says
+        // whether it was. Never touches the transport, so it may run on
+        // the caller's own stack.
+        11 => {
+            let statement = unsafe { &*command.statement.cast::<PreparedStatement>() };
+            if parameters.len() != statement.params.len() {
+                return Err(Error::Protocol("wrong number of prepared statement parameters"));
+            }
+            let id = Statement::Id(statement.statement_id);
+            let batched = with_values(parameters, |values| {
+                session.try_send(Request::Execute { statement: id, params: values })
+            })?;
+            command.total = u64::from(batched);
+            Ok(())
+        }
+        // Replies down to `depth` left unread, in one call.
+        10 => session.read_replies(command.depth),
         _ => Err(Error::Protocol("unknown MySQL v2 bridge operation")),
     };
     command.pending = session.pending();

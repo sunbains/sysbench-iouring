@@ -1836,6 +1836,29 @@ int execute_core(LuaVm* vm, LuaStatement* statement) {
         if (owner->m_error_kind != 0) [[unlikely]] owner->clear_error();
         return kDone;
     }
+    /* A pipelined execute with room in the window only joins the batch the
+    client is building: done here, without yielding. A full window, or a
+    client that must reach its transport, takes the yielding path. */
+    if (owner->m_pipeline_depth > 1 &&
+        owner->m_connection->pending_replies() < owner->m_pipeline_depth) [[likely]] {
+        bind_values(*statement, statement->m_values);
+        db::Error& error = vm->scratch_error();
+        const auto sent_at = Clock::now();
+        const int sent = statement->m_statement->try_send_execute(
+            std::span<const db::BindValue>(statement->m_values, statement->m_parameter_count), error);
+        if (sent > 0) [[likely]] {
+            owner->note_sent(sent_at);
+            if (stats != nullptr) stats->use_request_latency();
+            if (owner->m_error_kind != 0) [[unlikely]] owner->clear_error();
+            current_result(*owner, vm->result_resource()).begin();
+            return kDone;
+        }
+        if (sent < 0) [[unlikely]] {
+            owner->set_error(error, vm->is_ignorable(error.code()));
+            if (recording) stats->record_error();
+            return kFailed;
+        }
+    }
     vm->m_pending = Pending{};
     vm->m_pending.m_kind =
         owner->m_pipeline_depth > 1 ? PendingKind::ExecuteSend : PendingKind::Execute;
@@ -2269,12 +2292,21 @@ namespace sb {
 namespace {
 
 Task<bool> LuaVm::read_replies(LuaConnection* connection, std::uint32_t keep) {
+    /* A run of replies is read in one step. Each request's latency runs from
+    its own send to the moment the run it completed in was read: replies
+    that arrived together are stamped together, so a request's latency
+    includes waiting for the rest of its run, which is what the script sees. */
     while (connection->m_connection->pending_replies() > keep) {
-        auto status = co_await connection->m_connection->read_reply(result_resource());
-        const auto sent = connection->take_sent();
-        if (sent && m_stats != nullptr && stats_enabled()) {
+        const std::uint32_t before = connection->m_connection->pending_replies();
+        auto status = co_await connection->m_connection->read_replies(keep, result_resource());
+        const std::uint32_t read = before - connection->m_connection->pending_replies();
+        const bool record = m_stats != nullptr && stats_enabled();
+        const auto now = Clock::now();
+        for (std::uint32_t index = 0; index < read; ++index) {
+            const auto sent = connection->take_sent();
+            if (!sent || !record) continue;
             const auto round_trip =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - *sent).count();
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now - *sent).count();
             m_stats->record_request_latency(round_trip < 0 ? 0 : static_cast<std::uint64_t>(round_trip));
         }
         if (connection->m_connection->pending_replies() == 0) connection->m_sent_count = 0;
@@ -2283,6 +2315,7 @@ Task<bool> LuaVm::read_replies(LuaConnection* connection, std::uint32_t keep) {
             if (m_stats != nullptr && stats_enabled()) m_stats->record_error();
             co_return false;
         }
+        if (read == 0) break;
     }
     co_return true;
 }
@@ -2317,7 +2350,7 @@ Task<int> LuaVm::perform_pending(lua_State* coroutine) {
                 LuaConnection* connection = action.m_connection;
                 const std::uint32_t depth = connection->m_pipeline_depth;
                 if (connection->m_connection->pending_replies() >= depth &&
-                    !co_await read_replies(connection, 0)) {
+                    !co_await read_replies(connection, depth / 2)) {
                     lua_pushnil(coroutine);
                     co_return 1;
                 }
@@ -2341,7 +2374,7 @@ Task<int> LuaVm::perform_pending(lua_State* coroutine) {
                 LuaConnection* connection = statement->m_connection;
                 const std::uint32_t depth = connection->m_pipeline_depth;
                 if (connection->m_connection->pending_replies() >= depth &&
-                    !co_await read_replies(connection, 0)) {
+                    !co_await read_replies(connection, depth / 2)) {
                     lua_pushnil(coroutine);
                     co_return 1;
                 }

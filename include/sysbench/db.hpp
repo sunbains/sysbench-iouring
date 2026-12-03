@@ -235,6 +235,16 @@ public:
         (void)scratch;
         co_return Status::ok();
     }
+    // Reads the oldest replies until at most `keep` are left unread; stops
+    // at the first that failed (which is read). A client that can take a
+    // run of replies in one step overrides this.
+    virtual Task<Status> read_replies(std::uint32_t keep, mem::MemoryResource& scratch) {
+        while (pending_replies() > keep) {
+            auto status = co_await read_reply(scratch);
+            if (status.is_err()) co_return status;
+        }
+        co_return Status::ok();
+    }
     [[nodiscard]] virtual std::uint32_t pending_replies() const noexcept { return 0; }
     // Synchronous requests (sysbench's blocking architecture): the
     // request completes inside the call, with no coroutine, as with
@@ -290,6 +300,14 @@ public:
         auto result = co_await execute(parameters, scratch);
         if (result.is_err()) co_return Status::err(result.error());
         co_return Status::ok();
+    }
+    // A pipelined execute sent without suspending, when the client can
+    // simply batch it: 1 sent, 0 not possible now (use send_execute), -1
+    // failed with `error` set. The default never can.
+    virtual int try_send_execute(std::span<const BindValue> parameters, Error& error) {
+        (void)parameters;
+        (void)error;
+        return 0;
     }
     // Synchronous execute (see Connection::supports_sync() and query_into()).
     virtual bool execute_into(std::span<const BindValue> parameters, ResultSet& out,

@@ -613,6 +613,7 @@ public:
                                   mem::MemoryResource& scratch) override;
     bool execute_into(std::span<const db::BindValue> parameters, db::ResultSet& out,
                       mem::MemoryResource& resource, db::Error& error) override;
+    int try_send_execute(std::span<const db::BindValue> parameters, db::Error& error) override;
     Task<db::Status> close() override;
     [[nodiscard]] bool closed() const noexcept override { return m_closed; }
     [[nodiscard]] std::string_view sql() const noexcept override { return m_sql; }
@@ -732,6 +733,15 @@ public:
         SbV2Command command = m_call.command();
         command.operation = SB_V2_READ_REPLY;
         command.client = m_client;
+        co_return co_await run_pipelined(command);
+    }
+    Task<db::Status> read_replies(std::uint32_t keep, mem::MemoryResource& scratch) override {
+        (void)scratch;
+        if (!healthy()) co_return db::Status::err(db::Error("MySQL v2 connection is closed"));
+        SbV2Command command = m_call.command();
+        command.operation = SB_V2_READ_REPLIES;
+        command.client = m_client;
+        command.depth = keep;
         co_return co_await run_pipelined(command);
     }
     [[nodiscard]] std::uint32_t pending_replies() const noexcept override { return m_pending; }
@@ -891,6 +901,28 @@ public:
         co_return co_await run_pipelined(command);
     }
 
+    /* A pipelined execute that only joins the batch: run where the caller
+    stands (no coroutine, no second stack), since the client then never
+    reaches its transport. 1 sent, 0 not possible now, -1 failed. */
+    int try_send_execute(void* statement, std::span<const db::BindValue> parameters, db::Error& error) {
+        SbV2Value values[16];
+        if (parameters.size() > std::size(values)) return 0;
+        bind(parameters, values);
+        SbV2Command command = m_call.command();
+        command.operation = SB_V2_TRY_SEND_EXECUTE;
+        command.client = m_client;
+        command.statement = statement;
+        command.parameters = values;
+        command.parameter_count = parameters.size();
+        auto status = m_call.run_direct(command);
+        m_pending = command.pending;
+        if (status.is_err()) {
+            error = status.error();
+            return -1;
+        }
+        return command.total != 0 ? 1 : 0;
+    }
+
 private:
     // The parameters, borrowed: the client sends string values from the
     // caller's memory.
@@ -987,6 +1019,14 @@ Task<db::Status> RustStatement::send_execute(std::span<const db::BindValue> para
         co_return co_await m_connection->send_query(m_sql, scratch);
     }
     co_return co_await m_connection->send_execute(m_statement, parameters);
+}
+
+int RustStatement::try_send_execute(std::span<const db::BindValue> parameters, db::Error& error) {
+    if (m_closed || m_statement == nullptr || !m_connection->healthy() ||
+        m_generation != m_connection->generation()) {
+        return 0;
+    }
+    return m_connection->try_send_execute(m_statement, parameters, error);
 }
 
 bool RustStatement::execute_into(std::span<const db::BindValue> parameters, db::ResultSet& out,
