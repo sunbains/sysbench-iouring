@@ -557,7 +557,9 @@ public:
     // table is not searched on every sysbench.rand.default() call.
     enum class RandKind : std::uint8_t { Unknown, Uniform, Gaussian, Pareto, Zipfian };
     RandKind m_rand_kind = RandKind::Unknown;
-    double m_pareto_h = 0.2;
+    // ln h / ln(1 - h) for --rand-pareto-h = h (default 0.2), the power a
+    // pareto draw raises u to.
+    double m_pareto_power = 0.0;
     [[nodiscard]] RandKind rand_kind() {
         if (m_rand_kind == RandKind::Unknown) {
             const std::string_view type = options().as_string("rand-type", "uniform");
@@ -565,9 +567,15 @@ public:
                           : type == "pareto" ? RandKind::Pareto
                           : type == "zipfian" ? RandKind::Zipfian
                                               : RandKind::Uniform;
-            m_pareto_h = options().as_double("rand-pareto-h", 0.2);
+            const double h = options().as_double("rand-pareto-h", 0.2);
+            m_pareto_power = std::log(h) / std::log(1.0 - h);
         }
         return m_rand_kind;
+    }
+    // sysbench.rand.pareto() follows --rand-pareto-h as --rand-type=pareto does.
+    [[nodiscard]] double pareto_power() {
+        (void)rand_kind();
+        return m_pareto_power;
     }
     [[nodiscard]] mem::MemoryResource& result_resource() {
         return m_event_scope;
@@ -1231,6 +1239,13 @@ int l_rand_uniform_uint64(lua_State* L) {
     });
 }
 
+// sysbench's pareto: low + (high - low + 1) * u^power, power = ln h / ln(1 - h)
+// for --rand-pareto-h = h.  The one formula sysbench.rand.default() (with
+// --rand-type=pareto) and sysbench.rand.pareto() draw by.
+double pareto_draw(Rng& rng, double power, double low, double high) noexcept {
+    return low + (high - low + 1) * std::pow(rng.uniform_double(), power);
+}
+
 std::uint64_t rand_default_value(LuaVm* vm, std::int64_t a, std::int64_t b) {
     const std::uint64_t low = static_cast<std::uint64_t>(std::min(a, b));
     const std::uint64_t high = static_cast<std::uint64_t>(std::max(a, b));
@@ -1249,12 +1264,9 @@ std::uint64_t rand_default_value(LuaVm* vm, std::int64_t a, std::int64_t b) {
         return static_cast<std::uint64_t>(sampled);
     }
     if (kind == LuaVm::RandKind::Pareto) {
-        const double shape = vm->m_pareto_h;
-        const double exponent = std::log(shape) / std::log(1.0 - shape);
-        const double sampled = static_cast<double>(low) +
-                               (static_cast<double>(high - low + 1) *
-                                std::pow(vm->rng().uniform_double(), exponent));
-        return static_cast<std::uint64_t>(sampled);
+        return static_cast<std::uint64_t>(pareto_draw(vm->rng(), vm->m_pareto_power,
+                                                      static_cast<double>(low),
+                                                      static_cast<double>(high)));
     }
     // Zipfian
     const double u = vm->rng().uniform_double();
@@ -1291,8 +1303,8 @@ std::int64_t rand_gaussian_value(Rng& rng, double a, double b) noexcept {
     const double deviation = (b - a) / 6.0;
     return static_cast<std::int64_t>(std::clamp(mean + z * deviation, a, b));
 }
-std::int64_t rand_pareto_value(Rng& rng, double a, double b) noexcept {
-    return static_cast<std::int64_t>(a + (b - a + 1) * std::pow(rng.uniform_double(), 1.5));
+std::int64_t rand_pareto_value(LuaVm* vm, double a, double b) {
+    return static_cast<std::int64_t>(pareto_draw(vm->rng(), vm->pareto_power(), a, b));
 }
 std::int64_t rand_zipfian_value(Rng& rng, double a, double b) noexcept {
     const double u = rng.uniform_double();
@@ -1310,7 +1322,7 @@ int l_rand_gaussian(lua_State* L) {
 
 int l_rand_pareto(lua_State* L) {
     return protected_call(L, [&] {
-        lua_pushinteger(L, rand_pareto_value(current_vm(L)->rng(),
+        lua_pushinteger(L, rand_pareto_value(current_vm(L),
                                              static_cast<double>(luaL_checkinteger(L, 1)),
                                              static_cast<double>(luaL_checkinteger(L, 2))));
         return 1;
@@ -2112,8 +2124,12 @@ double rand_gaussian(std::int64_t a, std::int64_t b) noexcept {
         rand_gaussian_value(tls_vm->rng(), static_cast<double>(a), static_cast<double>(b)));
 }
 double rand_pareto(std::int64_t a, std::int64_t b) noexcept {
-    return static_cast<double>(
-        rand_pareto_value(tls_vm->rng(), static_cast<double>(a), static_cast<double>(b)));
+    try {
+        return static_cast<double>(
+            rand_pareto_value(tls_vm, static_cast<double>(a), static_cast<double>(b)));
+    } catch (...) {
+        return static_cast<double>(std::min(a, b));
+    }
 }
 double rand_zipfian(std::int64_t a, std::int64_t b) noexcept {
     return static_cast<double>(

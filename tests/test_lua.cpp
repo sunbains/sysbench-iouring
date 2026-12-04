@@ -401,6 +401,49 @@ TEST("Lua CPU benchmark and random API") {
     CHECK_EQ(result, 0);
 }
 
+TEST("rand distributions match the rig's") {
+    struct Case {
+        const char* m_spread;
+        const char* m_rand_type;
+        const char* m_pareto_h;
+    };
+    const Case cases[] = {
+        {"uniform", "uniform", "0.2"},
+        {"pareto", "pareto", "0.2"},
+        {"zipfian", "zipfian", "0.2"},
+        {"pareto_h_half", "uniform", "0.5"},
+    };
+    for (const Case& test_case : cases) {
+        mem::RootArena root(256 * 1024 * 1024);
+        mem::HeapArena main_heap(root, 64 * 1024 * 1024);
+        Options options(main_heap);
+        mem::String error{mem::Allocator<char>(&main_heap)};
+        LuaEngine engine(main_heap, options, "tests/fixtures/lua_rand_spread.lua", "run",
+                         0, nullptr);
+        CHECK(engine.load(error));
+        CHECK(engine.collect_options(error));
+        CHECK(options.set("spread", test_case.m_spread, error));
+        CHECK(options.set("rand-type", test_case.m_rand_type, error));
+        CHECK(options.set("rand-pareto-h", test_case.m_pareto_h, error));
+        CHECK(options.set("seed", "7", error));
+        CHECK(engine.install_options(error));
+
+        Runtime runtime;
+        runtime.start(runtime_config());
+        LuaRunOptions run_options;
+        run_options.m_threads = 1;
+        run_options.m_events = 1;
+        run_options.m_time_seconds = 60;
+        run_options.m_report_interval = 0;
+        // 200,000 distinct keys in one Lua table.
+        run_options.m_lua_heap_bytes = 64ull * 1024 * 1024;
+        const int result = engine.run(runtime, run_options);
+        runtime.shutdown();
+        std::println("  rand spread {}: {}", test_case.m_spread, result == 0 ? "ok" : "FAILED");
+        CHECK_EQ(result, 0);
+    }
+}
+
 TEST("Lua run_command dispatches prepare and cleanup") {
     MockServer server;
     REQUIRE(server.started());
